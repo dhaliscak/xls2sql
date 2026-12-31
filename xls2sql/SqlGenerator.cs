@@ -45,6 +45,36 @@ namespace xls2sql
             foreach (byte[] c in Chunks) stream.Write(c, 0, c.Length);
         }
 
+        /// <summary>Publish only after every chunk has been written and the stream has closed.</summary>
+        public void Save(string path)
+        {
+            if (Length == 0)
+                throw new InvalidOperationException("There is no SQL to save.");
+
+            // Keep the temporary file on the same volume for both Move and Replace.
+            string destination = Path.GetFullPath(path);
+            string temp = Path.Combine(Path.GetDirectoryName(destination), Path.GetRandomFileName());
+            var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16);
+            try
+            {
+                using (stream)
+                    WriteTo(stream);
+
+                if (File.Exists(destination))
+                    File.Replace(temp, destination, null);
+                else
+                    File.Move(temp, destination);
+            }
+            catch
+            {
+                // A cleanup failure should not hide the original write or replacement error.
+                try { File.Delete(temp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
+        }
+
         /// <summary>Decodes the whole script into one string (only for clipboard).</summary>
         public string ToText()
         {
@@ -145,8 +175,15 @@ namespace xls2sql
         {
             string nl = Environment.NewLine;
             List<string[]> rows = data.Rows;
+            if (rows.Count == 0)
+                throw new InvalidDataException("The sheet is empty. Choose a sheet with a header and data rows.");
 
             List<string> headers = GetColumnNames(rows, s.TrimWhiteSpaces);
+            if (headers.Count == 0)
+                throw new InvalidDataException("The first row has no column names. Choose a sheet with a header row.");
+            if (rows.Count < 2)
+                throw new InvalidDataException("There are no data rows below the header. Choose a sheet with data.");
+
             string columnNames = GenerateColumnNames(headers);
             int headerCount = headers.Count;
             string insertHead = $"INSERT INTO {s.TableName} ({columnNames}) {nl}VALUES ";
@@ -164,7 +201,7 @@ namespace xls2sql
             }
             prologue.Append(insertHead);
 
-            int dataRows = Math.Max(0, rows.Count - 1);
+            int dataRows = rows.Count - 1;
             int chunkCount = (dataRows + ChunkRows - 1) / ChunkRows;
             // [prologue, chunk 0..n-1, ";"]
             var parts = new byte[chunkCount + 2][];
@@ -348,8 +385,6 @@ namespace xls2sql
         private static List<string> GetColumnNames(List<string[]> rows, bool trimWhiteSpaces)
         {
             var headers = new List<string>();
-            if (rows.Count == 0) return headers;
-
             foreach (string cell in rows[0])
             {
                 string header = cell;

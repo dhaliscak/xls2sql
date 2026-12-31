@@ -2,7 +2,6 @@ using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -70,29 +69,36 @@ namespace xls2sql
         private void LoadFile(string filePath)
         {
             var timer = Stopwatch.StartNew();
+            // If reading the workbook fails, Save must not reuse the previous sheet.
+            _loadedFilePath = null;
+            _sheetNames = null;
+            _sheetCache.Clear();
+            txtFilepath.Clear();
+            cmbWorkbook.ItemsSource = null;
+            cmbWorkbook.Visibility = Visibility.Collapsed;
+
             try
             {
                 string[] tableNames = SheetReader.ReadSheetNames(filePath);
-                int totalTables = tableNames.Length;
                 _loadedFilePath = filePath;
                 _sheetNames = tableNames;
-                _sheetCache.Clear();
+                txtFilepath.Text = filePath;
 
                 cmbWorkbook.ItemsSource = tableNames;
-                if (totalTables > 1)
+                if (tableNames.Length > 1)
                 {
                     cmbWorkbook.Visibility = Visibility.Visible;
                     cmbWorkbook.SelectedIndex = -1;
                 }
                 else
                 {
-                    cmbWorkbook.Visibility = Visibility.Collapsed;
                     cmbWorkbook.SelectedIndex = 0;
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "xls2sql", MessageBoxButton.OK, MessageBoxImage.Exclamation);
+                ShowError("Could not open the file.", ex);
+                return;
             }
 
             txtStatus.Text = $"File Loading Time: {timer.ElapsedMilliseconds}ms";
@@ -125,13 +131,16 @@ namespace xls2sql
             };
 
             if (dialog.ShowDialog() == true)
-            {
-                txtFilepath.Text = dialog.FileName;
                 LoadFile(dialog.FileName);
-            }
         }
 
-        private async void BtnExecute_Click(object sender, RoutedEventArgs e)
+        private async void BtnExecute_Click(object sender, RoutedEventArgs e) =>
+            await GenerateOrSaveAsync(save: false);
+
+        private async void BtnSave_Click(object sender, RoutedEventArgs e) =>
+            await GenerateOrSaveAsync(save: true);
+
+        private async Task GenerateOrSaveAsync(bool save)
         {
             string errors = ValidateInputs();
             if (!string.IsNullOrEmpty(errors))
@@ -142,24 +151,45 @@ namespace xls2sql
 
             SetButtonsEnabled(false);
             var timer = Stopwatch.StartNew();
+            SqlOutput output = null;
+            try
+            {
+                if (!save)
+                {
+                    // Drop the previous result before generating a new preview.
+                    _output = null;
+                    txtEditor.Clear();
+                    btnCopyAll.Visibility = Visibility.Collapsed;
+                }
 
-            // Drop the previous result first so old and new output are never alive together.
-            _output = null;
-            txtEditor.Clear();
-            btnCopyAll.Visibility = Visibility.Collapsed;
-
-            SqlSettings settings = ReadSettings();
-            SqlOutput output = await GenerateSQLQueryAsync(settings);
-            OutputIndex index = await Task.Run(() => OutputIndex.Build(output));
-
-            _output = output;
-            txtEditor.SetOutput(index);
-            btnCopyAll.Visibility = output.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-
-            txtStatus.Text = $"Execution Time: {timer.ElapsedMilliseconds}ms";
-            SetButtonsEnabled(true);
-
-            ReleaseFreedMemory();
+                SqlSettings settings = ReadSettings();
+                output = await GenerateSQLQueryAsync(settings);
+                if (save)
+                {
+                    string fileName = settings.TableName + ".txt";
+                    string filePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
+                    await Task.Run(() => output.Save(filePath));
+                    txtStatus.Text = $"Saved to {fileName} | Execution Time: {timer.ElapsedMilliseconds}ms";
+                }
+                else
+                {
+                    OutputIndex index = await Task.Run(() => OutputIndex.Build(output));
+                    txtEditor.SetOutput(index);
+                    _output = output;
+                    btnCopyAll.Visibility = Visibility.Visible;
+                    txtStatus.Text = $"Execution Time: {timer.ElapsedMilliseconds}ms";
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowError(save ? "Could not save the SQL script." : "Could not generate SQL.", ex);
+            }
+            finally
+            {
+                SetButtonsEnabled(true);
+                output = null;
+                ReleaseFreedMemory();
+            }
         }
 
         // Generation leaves large temporary buffers on the large object heap, which the GC neither
@@ -175,35 +205,10 @@ namespace xls2sql
 #endif
         }
 
-        private async void BtnSave_Click(object sender, RoutedEventArgs e)
+        private void ShowError(string message, Exception error)
         {
-            string errors = ValidateInputs();
-            if (!string.IsNullOrEmpty(errors))
-            {
-                MessageBox.Show(errors, "xls2sql", MessageBoxButton.OK, MessageBoxImage.Exclamation);
-                return;
-            }
-
-            SetButtonsEnabled(false);
-            var timer = Stopwatch.StartNew();
-
-            SqlSettings settings = ReadSettings();
-            SqlOutput output = await GenerateSQLQueryAsync(settings);
-
-            string fileName = string.IsNullOrEmpty(settings.TableName) ? "tablename.txt" : settings.TableName + ".txt";
-            string filePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
-            // Same bytes as File.WriteAllText (UTF-8, no BOM), streamed chunk by chunk.
-            await Task.Run(() =>
-            {
-                using (var stream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
-                    output.WriteTo(stream);
-            });
-
-            txtStatus.Text = $"Saved to {fileName} | Execution Time: {timer.ElapsedMilliseconds}ms";
-            SetButtonsEnabled(true);
-
-            output = null;
-            ReleaseFreedMemory();
+            txtStatus.Text = message;
+            MessageBox.Show($"{message}\n\n{error.Message}", "xls2sql", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         private void BtnCopyAll_Click(object sender, RoutedEventArgs e)
@@ -224,16 +229,8 @@ namespace xls2sql
 
         private async Task<SqlOutput> GenerateSQLQueryAsync(SqlSettings settings)
         {
-            try
-            {
-                SheetData data = await GetSheetData(settings.SheetName);
-                return await Task.Run(() => SqlGenerator.Generate(settings, data));
-            }
-            catch
-            {
-                MessageBox.Show("Error Occurred", "Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return SqlOutput.Empty;
-            }
+            SheetData data = await GetSheetData(settings.SheetName);
+            return await Task.Run(() => SqlGenerator.Generate(settings, data));
         }
 
         private void SetButtonsEnabled(bool enabled)
@@ -287,7 +284,6 @@ namespace xls2sql
                 return;
             }
 
-            txtFilepath.Text = filePath;
             LoadFile(filePath);
         }
     }

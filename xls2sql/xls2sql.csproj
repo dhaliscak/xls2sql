@@ -12,6 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SaveTests" />
     <PackageReference Include="Sylvan.Data.Csv" Version="1.4.4" />
     <PackageReference Include="Sylvan.Data.Excel" Version="0.5.8" />
   </ItemGroup>
